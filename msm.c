@@ -10,13 +10,18 @@
 #include <dlfcn.h>
 #include <drm_fourcc.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <msm_drm.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <xf86drm.h>
+
+#include "external/dma-heap.h"
 
 #include "drv_helpers.h"
 #include "drv_priv.h"
@@ -35,6 +40,9 @@
 #define PLANE_SIZE_ALIGN 4096
 
 #define MSM_UBWC_TILING 1
+
+/* Memory that only the video decoder and the display can access. */
+#define MSM_PROTECTED_HEAP "/dev/dma_heap/qcom,cp-pixel"
 
 static const uint32_t render_target_formats[] = { DRM_FORMAT_ABGR8888,	   DRM_FORMAT_ARGB8888,
 						  DRM_FORMAT_RGB565,	   DRM_FORMAT_XBGR8888,
@@ -260,6 +268,10 @@ static int msm_init(struct driver *drv)
 			       BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE | BO_USE_SCANOUT |
 				   BO_USE_HW_VIDEO_ENCODER);
 
+	/* Protected video, linear only: nothing else was tested with the hardware. */
+	if (access(MSM_PROTECTED_HEAP, F_OK) == 0)
+		drv_modify_combination(drv, DRM_FORMAT_NV12, &LINEAR_METADATA, BO_USE_PROTECTED);
+
 	/*
 	 * R8 format is used for Android's HAL_PIXEL_FORMAT_BLOB and is used for JPEG snapshots
 	 * from camera and input/output from hardware decoder/encoder.
@@ -395,6 +407,43 @@ static int msm_bo_flush(struct bo *bo, struct mapping *mapping)
 	return msm_cache_op(mapping);
 }
 
+/* The kernel driver knows from the dma-buf that it is protected, so just import it. */
+static int msm_protected_bo_create(struct bo *bo)
+{
+	struct dma_heap_allocation_data args = {
+		.len = bo->meta.total_size,
+		.fd_flags = O_RDWR | O_CLOEXEC,
+	};
+	int heap, ret = 0;
+
+	/* Any CPU access would fault. */
+	if (bo->meta.use_flags & BO_USE_SW_MASK)
+		return -EINVAL;
+
+	heap = open(MSM_PROTECTED_HEAP, O_RDONLY | O_CLOEXEC);
+	if (heap < 0) {
+		ret = -errno;
+		drv_loge("cannot open %s: %s\n", MSM_PROTECTED_HEAP, strerror(-ret));
+		return ret;
+	}
+
+	if (ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &args))
+		ret = -errno;
+	close(heap);
+	if (ret) {
+		drv_loge("cannot allocate protected memory: %s\n", strerror(-ret));
+		return ret;
+	}
+
+	if (drmPrimeFDToHandle(bo->drv->fd, args.fd, &bo->handle.u32)) {
+		ret = -errno;
+		drv_loge("cannot import protected memory: %s\n", strerror(-ret));
+	}
+	close(args.fd);
+
+	return ret;
+}
+
 static int msm_bo_create_for_modifier(struct bo *bo, uint32_t width, uint32_t height,
 				      uint32_t format, const uint64_t modifier)
 {
@@ -403,6 +452,13 @@ static int msm_bo_create_for_modifier(struct bo *bo, uint32_t width, uint32_t he
 
 	bo->meta.tiling = (modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) ? MSM_UBWC_TILING : 0;
 	msm_calculate_layout(bo);
+
+	if (bo->meta.use_flags & BO_USE_PROTECTED) {
+		if (modifier != DRM_FORMAT_MOD_LINEAR)
+			return -EINVAL;
+		bo->meta.format_modifier = modifier;
+		return msm_protected_bo_create(bo);
+	}
 
 	req.flags = msm_use_cached(bo->meta.use_flags) ? MSM_BO_CACHED : (MSM_BO_WC | MSM_BO_SCANOUT);
 	bo->meta.cached = !!(req.flags & MSM_BO_CACHED);
